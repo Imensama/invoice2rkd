@@ -19,7 +19,6 @@
 - `data/completions.json`
 - `tools/`
 - `docs/`
-- `examples/示例-入库单.xls`（纯虚构数据）
 - `requirements.txt`
 - `README.md`
 - `LICENSE`
@@ -79,9 +78,7 @@
    - `LICENSE`
    - `requirements.txt`
    - `invoice2rkd/`
-   - `docs/screenshot.png`
    - `docs/GitHub上传教程.md`
-   - `examples/示例-入库单.xls`
 6. 在下方 **Commit changes** 填：
    ```
    Initial commit: 扫描发票转入库单生成器

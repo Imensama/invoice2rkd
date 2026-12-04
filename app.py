@@ -4,11 +4,16 @@ import traceback
 from pathlib import Path
 
 
+def _error_log() -> Path:
+    return Path(os.environ.get("INVOICE2RKD_USER_DIR") or
+                Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Invoice2RKD") / "error.log"
+
+
 def _write_error_log(text: str):
     try:
-        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Invoice2RKD"
-        base.mkdir(parents=True, exist_ok=True)
-        with open(base / "error.log", "a", encoding="utf-8") as f:
+        path = _error_log()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
             f.write(text)
             f.write("\n" + "=" * 80 + "\n")
     except Exception:
@@ -32,7 +37,7 @@ def main():
             messagebox.showerror(
                 "程序出错",
                 "程序遇到错误，已写入日志：\n"
-                + str(Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Invoice2RKD" / "error.log")
+                + str(_error_log())
                 + "\n\n"
                 + text[-2000:],
             )

@@ -11,8 +11,15 @@ dist/
 *.pdf
 *.xls
 *.xlsx
-!examples/示例-入库单.xls
 data/catalog.json
 data/aliases.json
 示例输出/
 userdata/
+
+# Local invoice data and release staging
+.local/
+.verification/
+.test-state/
+.release-work/
+*.zip
+outputs/

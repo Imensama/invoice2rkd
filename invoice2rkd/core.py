@@ -12,8 +12,13 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+from .dates import calendar_date, pending
+from .money import calculated_tax, cents, reconcile_amounts
 
 import cv2
 import numpy as np
@@ -39,7 +44,8 @@ PDF_EXTS = {".pdf"}
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 
-USER_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+USER_DIR = Path(os.environ.get("INVOICE2RKD_USER_DIR") or
+                Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME)
 USER_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR = USER_DIR / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -124,6 +130,7 @@ class Catalog:
         self.by_name_spec = defaultdict(Counter)
         self.by_name = defaultdict(Counter)
         self.specs_by_seller_name = defaultdict(Counter)
+        self.receipt_pairs_by_seller = defaultdict(set)
         self.names = set()
         self.sellers = set()
         for r in self.rows:
@@ -136,6 +143,7 @@ class Catalog:
             self.names.add(name)
             if seller:
                 self.sellers.add(seller)
+                self.receipt_pairs_by_seller[seller].add((name, spec))
             if unit:
                 self.by_seller_name_spec[(seller, name, spec)][unit] += 1
                 self.by_seller_name[(seller, name)][unit] += 1
@@ -211,6 +219,34 @@ class Catalog:
                     best = (r, cand)
         return best[1] if best else name
 
+    def receipt_pair(self, seller: str, name: str, spec: str) -> tuple[str, str]:
+        source_name, source_spec = _receipt_key(name), _receipt_key(spec)
+        exact = set()
+        related = set()
+        for pair in self.receipt_pairs_by_seller.get(seller, ()):
+            old_name, old_spec = map(_receipt_key, pair)
+            if (old_name, old_spec) == (source_name, source_spec):
+                exact.add(pair)
+            elif not source_spec and old_spec and source_name == old_name + old_spec:
+                related.add(pair)
+            elif source_spec and not old_spec and old_name == source_name + source_spec:
+                related.add(pair)
+            elif (source_spec == old_spec and re.search(r"[0-9]", source_spec)
+                  and len(old_name) >= 3 and (source_name.startswith(old_name) or source_name.endswith(old_name))
+                  and re.findall(r"\d+", source_name) == re.findall(r"\d+", old_name)):
+                related.add(pair)
+        matches = exact or related
+        return next(iter(matches)) if len(matches) == 1 else (name, spec)
+
+
+def _receipt_key(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold().replace("×", "x").replace("*", "x")
+    return re.sub(r"\s+", "", value)
+
+
+def _receipt_alias_key(seller: str, name: str, spec: str) -> str:
+    return json.dumps([norm_text(seller), _receipt_key(name), _receipt_key(spec)], ensure_ascii=False)
+
 
 def _ratio(a: str, b: str) -> float:
     import difflib
@@ -235,6 +271,8 @@ class ResourceStore:
         self.completions.update(load_json(DATA_DIR / "completions.json", {}))
         self.completions.update(load_json(USER_DIR / "completions.json", {}))
         self.alias_overrides = load_json(USER_DIR / "aliases.json", {})
+        self.receipt_alias_path = USER_DIR / "receipt_aliases.json"
+        self.receipt_aliases = _read_json_file(self.receipt_alias_path)
 
     def reload(self):
         self.__init__()
@@ -270,6 +308,19 @@ class ResourceStore:
     def save_alias(self, seller: str, alias: str):
         self.alias_overrides[seller] = alias
         save_json(USER_DIR / "aliases.json", self.alias_overrides)
+
+    def receipt_pair(self, seller: str, name: str, spec: str) -> tuple[str, str]:
+        saved = self.receipt_aliases.get(_receipt_alias_key(seller, name, spec))
+        if (isinstance(saved, list) and len(saved) == 2
+                and all(isinstance(value, str) for value in saved) and saved[0].strip()):
+            return saved[0], saved[1]
+        return self.catalog.receipt_pair(seller, name, spec)
+
+    def save_receipt_alias(self, seller: str, name: str, spec: str, display_name: str, display_spec: str):
+        key = _receipt_alias_key(seller, name, spec)
+        aliases = {**_read_json_file(self.receipt_alias_path), key: [display_name, display_spec]}
+        save_json(self.receipt_alias_path, aliases)
+        self.receipt_aliases = aliases
 
 
 RESOURCES = ResourceStore()
@@ -492,12 +543,10 @@ def parse_qr_payload(payload: str) -> dict:
         date = parts[5].strip()
         if number:
             info["number"] = number
-        if re.fullmatch(r"\d+(?:\.\d+)?", amount):
-            try:
-                info["total"] = float(amount)
-            except ValueError:
-                pass
-        if re.fullmatch(r"\d{8}", date):
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", amount):
+            info["total"] = Decimal(amount)
+        if (parts[0].strip() == "01" and re.fullmatch(r"\d{2}", parts[1].strip())
+                and re.fullmatch(r"\d{8,24}", number) and re.fullmatch(r"\d{8}", date)):
             info["date"] = f"{date[:4]}.{date[4:6]}.{date[6:]}"
     return info
 
@@ -514,34 +563,60 @@ def ocr_invoice_number(boxes: list[dict]) -> str:
     return ""
 
 
-def ocr_invoice_date(boxes: list[dict]) -> str:
-    for b in boxes:
-        t = norm_text(b["t"])
-        m = re.search(r"开票日期[:：]?\s*(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})", t)
-        if not m:
-            m = re.search(r"(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})", t)
-        if m:
-            return f"{int(m.group(1)):04d}.{int(m.group(2)):02d}.{int(m.group(3)):02d}"
+_ISSUE_LABEL = re.compile(r"(?<!原)(?<!原发票)(?<!预计)(?<!计划)(?<!上次)开票日期[:：]?")
+_PRINTED_DATE = re.compile(
+    r"(?P<year>\d{4})(?:年(?P<month_cn>\d{1,2})月(?P<day_cn>\d{1,2})日?|"
+    r"(?P<sep>[./-])(?P<month>\d{1,2})(?P=sep)(?P<day>\d{1,2}))(?!\d)"
+)
+_DATE_SEPARATOR = re.compile(r"(?:或|至|到|、|/|~|～|—|–|-|，|,)")
+
+
+def _labelled_invoice_dates(boxes: list[dict]) -> set[str]:
+    # A text-layer label, colon and value may be separate adjacent boxes.
+    if boxes and all("x0" in box for box in boxes):
+        fields = ("".join(box["t"] for box in segment) for segment in _line_segments(boxes))
+    else:
+        fields = (box["t"] for box in boxes)
+    candidates = set()
+    for field_text in fields:
+        text = norm_text(field_text)
+        for label in _ISSUE_LABEL.finditer(text):
+            match = _PRINTED_DATE.match(text, label.end())
+            while match:
+                month = match["month_cn"] or match["month"]
+                day = match["day_cn"] or match["day"]
+                candidates.add(f"{match['year']}.{int(month):02d}.{int(day):02d}")
+                separator = _DATE_SEPARATOR.match(text, match.end())
+                match = _PRINTED_DATE.match(text, separator.end()) if separator else None
+    return candidates
+
+
+def _unique_invoice_date(candidates) -> str:
+    if len(candidates) == 1:
+        value = next(iter(candidates))
+        try:
+            date.fromisoformat(value.replace(".", "-"))
+            return value
+        except ValueError:
+            pass
     return ""
 
 
-def ocr_total(boxes: list[dict]) -> Optional[float]:
+def ocr_invoice_date(boxes: list[dict]) -> str:
+    return _unique_invoice_date(_labelled_invoice_dates(boxes))
+
+
+def ocr_total(boxes: list[dict]) -> Optional[Decimal]:
     for b in boxes:
         t = norm_text(b["t"])
         if "小写" in t or "价税合计" in t:
-            nums = re.findall(r"\d+(?:\.\d+)?", t.replace(",", ""))
-            if nums:
-                try:
-                    return float(nums[-1])
-                except ValueError:
-                    pass
-    for b in boxes:
-        t = norm_text(b["t"])
-        if ("¥" in t or "￥" in t) and re.search(r"\d+\.\d{2}", t):
-            try:
-                return float(re.findall(r"\d+(?:\.\d+)?", t.replace(",", ""))[-1])
-            except ValueError:
-                pass
+            # The amount in a merged label must be in the numeric section.
+            if "小写" in t:
+                t = t.split("小写", 1)[1]
+            match = re.search(r"(?:^|[:：)）¥￥])(-?\d[\d,]*\.\d{2})(?![\d.])", t)
+            value = parse_money(match[1]) if match else None
+            if value is not None:
+                return value
     return None
 
 
@@ -595,18 +670,9 @@ def _clean_name_value(value: str) -> str:
     return value
 
 
-def _seller_candidates(boxes: list[dict]) -> list[tuple[str, float]]:
-    candidates: list[tuple[str, float]] = []
-    for seg in _line_segments(boxes):
-        text = "".join(b["t"] for b in seg)
-        m = re.search(r"名\s*称\s*[:：]?\s*(.+)", text)
-        if not m:
-            continue
-        value = _clean_name_value(m.group(1))
-        if not value:
-            continue
-        candidates.append((value, seg[0]["x0"]))
-    return candidates
+_COMPANY_END = re.compile(r"(公司|商行|商店|门市|经营部|中心|工厂|厂|店|社|部|院|校)"
+                          r"(?:[（(](?:个体工商户|个人独资)[）)])?$")
+_PARTY_MARKER = re.compile(r"(?:销售方|销方|购买方|购方)(?:信息)?[:：]?")
 
 
 def _is_personal(value: str) -> bool:
@@ -625,40 +691,53 @@ def _is_buyer(value: str) -> bool:
 
 
 def seller_from_boxes(boxes: list[dict], width: Optional[float] = None) -> str:
-    """取销售方全称。新版电子发票固定为左侧购买方、右侧销售方。
-
-    购买方可能是“个人”（没有税号）；任何情况下都不能把“个人”或购买方公司当成卖方。
-    """
-    candidates = _seller_candidates(boxes)
-    if not candidates:
+    """Read the seller name from the party section above the item table."""
+    if not boxes:
         return ""
-    xs = [b["cx"] for b in boxes]
-    mid = float(width) / 2 if width else ((min(xs) + max(xs)) / 2 if xs else 0.0)
+    mid = width / 2 if width else (min(b["x0"] for b in boxes) + max(b["x1"] for b in boxes)) / 2
+    table_y = min((b["cy"] for b in boxes if norm_text(b["t"]) in ("项目名称", "货物或应税劳务、服务名称")),
+                  default=math.inf)
+    panel = [b for b in boxes if b["cy"] < table_y]
+    seller_markers = [b for b in panel if b["x0"] >= mid and norm_text(b["t"]) in
+                      ("销售方", "销售方信息", "销方", "销方信息")]
+    candidates: dict[int, set[str]] = defaultdict(set)
+    for line in _box_lines(panel):
+        line.sort(key=lambda b: b["x0"])
+        left = "".join(norm_text(b["t"]) for b in line if b["x0"] < mid)
+        right = "".join(norm_text(b["t"]) for b in line if b["x0"] >= mid)
+        for is_right, text in ((False, left), (True, right)):
+            marker = _PARTY_MARKER.match(text)
+            explicit_seller = bool(marker and marker[0].startswith("销"))
+            if marker:
+                if not explicit_seller:
+                    continue
+                text = text[marker.end():]
+            # Vertically stacked labels may leave one character beside the name.
+            text = re.sub(r"^[销售信息](?=名称)", "", text)
+            labelled = text.startswith("名称")
+            if text.startswith(("统一社会信用代码", "纳税人识别号", "税号", "地址", "电话", "开户行")):
+                continue
+            value = _clean_name_value(text)
+            if (not re.fullmatch(r"[\w（）()·&-]+", value) or not re.search(r"[a-zA-Z\u4e00-\u9fff]", value)
+                    or _is_personal(value) or _is_buyer(value)):
+                continue
+            company = _COMPANY_END.search(value)
+            if explicit_seller and (labelled or company):
+                candidates[3].add(value)
+            elif is_right and labelled:
+                candidates[2].add(value)
+            elif is_right and company:
+                y = line[0]["cy"]
+                if "名称" in left or any(abs(b["cy"] - y) <= 3 * b["h"] for b in seller_markers):
+                    candidates[1].add(value)
+    if candidates:
+        strongest = candidates[max(candidates)]
+        if len(strongest) == 1:
+            return next(iter(strongest))
+    return ""
 
-    def valid(value: str) -> bool:
-        return bool(value) and not _is_personal(value) and not _is_buyer(value)
 
-    right = [(v, x) for v, x in candidates if x >= mid - 8]
-    left = [(v, x) for v, x in candidates if x < mid - 8]
-    pool = [p for p in right if valid(p[0])]
-    if not pool:
-        pool = [p for p in left if valid(p[0])]
-    if not pool:
-        return ""
-    preferred = [p for p in pool if re.search(r"(公司|商行|商店|门市|经营部|中心|工厂|厂|店|社|部|院|校)$", p[0])]
-    seller = max(preferred or pool, key=len)[0]
-    known = RESOURCES.catalog.sellers
-    if seller in known:
-        return seller
-    best = None
-    for cand in known:
-        r = _ratio(seller, cand)
-        if r >= 0.88 and (best is None or r > best[0]):
-            best = (r, cand)
-    return best[1] if best else seller
-
-
-def invoice_total_from_boxes(boxes: list[dict]) -> Optional[float]:
+def invoice_total_from_boxes(boxes: list[dict]) -> Optional[Decimal]:
     """从“价税合计（小写）”行取价税合计，避免把中间金额当合计。"""
     small_labels = [b for b in boxes if "小写" in norm_text(b["t"])]
     for label in small_labels:
@@ -670,9 +749,12 @@ def invoice_total_from_boxes(boxes: list[dict]) -> Optional[float]:
             and re.search(r"\d+\.\d{2}", b["t"])
         ]
         if same_line:
-            value = parse_num(max(same_line, key=lambda b: b["x0"])["t"])
+            value = parse_money(max(same_line, key=lambda b: b["x0"])["t"])
             if value is not None:
                 return value
+        value = ocr_total([label])
+        if value is not None:
+            return value
     for b in boxes:
         if "价税合计" in norm_text(b["t"]):
             same_line = [
@@ -683,16 +765,18 @@ def invoice_total_from_boxes(boxes: list[dict]) -> Optional[float]:
                 and re.search(r"\d+\.\d{2}", t["t"])
             ]
             if same_line:
-                value = parse_num(max(same_line, key=lambda b: b["x1"])["t"])
+                value = parse_money(max(same_line, key=lambda b: b["x1"])["t"])
                 if value is not None:
                     return value
     return ocr_total(boxes)
 
 
 def amount_to_text(amount: float) -> str:
-    if abs(amount - round(amount)) < 0.005:
-        return str(int(round(amount)))
-    return f"{amount:.2f}"
+    try:
+        value = cents(amount)
+    except ValueError:
+        return str(amount)
+    return str(int(value)) if value == value.to_integral_value() else str(value)
 
 
 def strip_company_suffix(name: str) -> str:
@@ -756,6 +840,11 @@ def parse_num(s: str) -> Optional[float]:
         return float(m.group())
     except ValueError:
         return None
+
+
+def parse_money(text: str) -> Optional[Decimal]:
+    match = re.search(r"-?\d+(?:\.\d+)?", clean_num(text))
+    return Decimal(match.group()) if match else None
 
 
 def nums_in(s: str) -> list[float]:
@@ -938,10 +1027,21 @@ def col_ranges(headers: dict) -> dict:
     }
 
 
-def _round2(v: Optional[float]) -> Optional[float]:
-    if v is None:
-        return None
-    return round(float(v) + 1e-9, 2)
+def _subtotal_labels(boxes: list[dict], *, top: float, bottom: float, right: float) -> list[dict]:
+    candidates = [b for b in boxes if top < b["cy"] <= bottom and b["cx"] < right]
+    labels = [b for b in candidates if norm_text(b["t"]) == "合计"]
+    parts = [b for b in candidates if norm_text(b["t"]) in ("合", "计")]
+    for line in _box_lines(parts):
+        line.sort(key=lambda b: b["x0"])
+        if [norm_text(b["t"]) for b in line] == ["合", "计"]:
+            first, second = line
+            labels.append({**first, "cy": (first["cy"] + second["cy"]) / 2,
+                           "h": max(first["h"], second["h"])})
+    return labels
+
+
+def _has_currency_prefix(box: dict) -> bool:
+    return bool(re.match(r"^[-−]?[¥￥Yy]-?\d", norm_text(box["t"])))
 
 
 @dataclass
@@ -951,31 +1051,43 @@ class LineItem:
     spec: str = ""
     unit: str = ""
     qty: Optional[float] = None
-    amount: Optional[float] = None
-    tax: Optional[float] = None
-    rate: Optional[float] = None
+    amount: Optional[Decimal | float] = None
+    tax: Optional[Decimal | float] = None
+    rate: Optional[Decimal | float] = None
     unit_price: Optional[float] = None
     remark: str = ""
+    receipt_name: Optional[str] = None
+    receipt_spec: Optional[str] = None
+
+    def receipt_pair(self, seller: str) -> tuple[str, str]:
+        name, spec = self.name or "", self.spec or ""
+        if self.receipt_name is None and self.receipt_spec is None:
+            return RESOURCES.receipt_pair(seller, name, spec)
+        return (name if self.receipt_name is None else self.receipt_name,
+                spec if self.receipt_spec is None else self.receipt_spec)
 
     @property
     def price(self) -> Optional[float]:
         if self.unit_price is not None:
             return self.unit_price
-        if self.amount is None or not self.qty:
+        if self.amount is None or not self.qty or not math.isfinite(self.amount) or not math.isfinite(self.qty):
             return None
-        return self.amount / self.qty
+        return float(Decimal(str(self.amount)) / Decimal(str(self.qty)))
 
     @property
     def price_with_tax(self) -> Optional[float]:
-        if self.amount is None or self.tax is None or not self.qty:
+        gross = self.total
+        if gross is None or not self.qty or not math.isfinite(self.qty):
             return None
-        return round((self.amount + self.tax) / self.qty, 6)
+        return float(round(gross / Decimal(str(self.qty)), 6))
 
     @property
-    def total(self) -> Optional[float]:
-        if self.amount is None or self.tax is None:
+    def total(self) -> Optional[Decimal]:
+        try:
+            return cents(self.amount) + cents(self.tax)
+        except ValueError:
             return None
-        return round(self.amount + self.tax, 2)
+
 
 
 @dataclass
@@ -989,9 +1101,9 @@ class Invoice:
     seller_alias: str = ""
     invoice_number: str = ""
     invoice_date: str = ""
-    amount_total: Optional[float] = None
-    tax_total: Optional[float] = None
-    total: Optional[float] = None
+    amount_total: Optional[Decimal | float] = None
+    tax_total: Optional[Decimal | float] = None
+    total: Optional[Decimal | float] = None
     items: list[LineItem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     status: str = "ok"
@@ -999,56 +1111,93 @@ class Invoice:
     arrival_date: str = ""
     stock_date: str = ""
     qr_payloads: list[str] = field(default_factory=list)
+    invoice_date_candidates: tuple[str, ...] = ()
 
-    def sum_amount(self) -> float:
-        return round(sum((i.amount or 0) for i in self.items), 2)
+    date_sources: dict[str, str] = field(default_factory=dict)
+    estimate_anchor: str = ""
+    estimates_confirmed: bool = False
+    confirmed_values: tuple[str, ...] = ()
+    totals_from_lines: list[str] = field(default_factory=list)
 
-    def sum_tax(self) -> float:
-        return round(sum((i.tax or 0) for i in self.items), 2)
+    def __post_init__(self):
+        if self.invoice_date:
+            self.date_sources.setdefault("invoice_date", "recognized" if self.source_file else "manual")
+        for name in ("arrival_date", "stock_date"):
+            if getattr(self, name):
+                self.date_sources.setdefault(name, "manual")
+
+    def sum_amount(self):
+        return sum((cents(i.amount) for i in self.items), Decimal(0))
+
+    def sum_tax(self):
+        return sum((cents(i.tax) for i in self.items), Decimal(0))
+
+    def money_errors(self) -> list[str]:
+        errors = reconcile_amounts([(i.amount, i.tax) for i in self.items],
+                                   self.amount_total, self.tax_total, self.total)
+        for index, item in enumerate(self.items, 1):
+            for label, value in (("数量", item.qty), ("单价", item.unit_price), ("税率", item.rate)):
+                if value is not None and not math.isfinite(value):
+                    errors.append(f"第{index}行{label}无效")
+        return errors
+
+    def fill_missing_subtotals(self) -> bool:
+        """Fill absent subtotals only when all recorded amounts agree."""
+        fields = [name for name in ("amount_total", "tax_total") if getattr(self, name) is None]
+        if not fields or not self.items:
+            return False
+        try:
+            sums = {"amount_total": self.sum_amount(), "tax_total": self.sum_tax()}
+            if any(cents(getattr(self, name)) != amount for name, amount in sums.items() if name not in fields):
+                return False
+            if sum(sums.values()) != cents(self.total):
+                return False
+        except ValueError:
+            return False
+        for name in fields:
+            setattr(self, name, sums[name])
+        self.totals_from_lines.extend(name for name in fields if name not in self.totals_from_lines)
+        return True
 
     def finalize_totals(self):
-        if self.amount_total is None:
-            self.amount_total = self.sum_amount()
-        if self.tax_total is None:
-            if self.total is not None:
-                self.tax_total = round(self.total - (self.amount_total or 0), 2)
+        """Validate the recorded amounts for callers of the original model API."""
+        errors = self.money_errors()
+        if errors:
+            raise ValueError("\n".join(errors))
+
+    def date_errors(self, require_confirmation=True) -> list[str]:
+        errors = []
+        dates = []
+        for label, value in (("到货日期", self.arrival_date), ("入库日期", self.stock_date),
+                             ("开票日期", self.invoice_date)):
+            if not value or not value.strip():
+                errors.append(f"缺少{label}")
+                continue
+            parsed = calendar_date(value)
+            if parsed is None:
+                errors.append(f"{label}无效")
             else:
-                self.tax_total = self.sum_tax()
-        if self.total is None:
-            self.total = round((self.amount_total or 0) + (self.tax_total or 0), 2)
-        diff_a = round((self.amount_total or 0) - self.sum_amount(), 2)
-        diff_t = round((self.tax_total or 0) - self.sum_tax(), 2)
-        if self.items and (abs(diff_a) > 0.003 or abs(diff_t) > 0.003):
-            if abs(diff_a) <= 0.05 and abs(diff_t) <= 0.05:
-                last = self.items[-1]
-                if last.amount is not None:
-                    last.amount = round(last.amount + diff_a, 2)
-                if last.tax is not None:
-                    last.tax = round(last.tax + diff_t, 2)
-            else:
-                self.warnings.append(
-                    f"明细合计({self.sum_amount():.2f}+{self.sum_tax():.2f})与发票合计不一致"
-                )
+                dates.append(parsed)
+        if not errors and not dates[0] < dates[1] < dates[2]:
+            errors.append("日期顺序应为：到货日期 < 入库日期 < 开票日期")
+        if "generated" in self.date_sources.values():
+            if self.estimate_anchor != self.invoice_date:
+                errors.append("估算锚点已变更")
+            elif require_confirmation and pending(self):
+                errors.append("估算日期待确认")
+        return errors
 
     def validate(self) -> list[str]:
         warnings = list(self.warnings)
+        if self.totals_from_lines:
+            warnings.append("金额或税金合计由明细补齐，请核对票面")
         if not self.seller:
             warnings.append("未识别到销售方名称")
         if not self.invoice_number:
             warnings.append("未识别到发票号码")
         if not self.invoice_date:
             warnings.append("未识别到开票日期")
-        if not self.items:
-            warnings.append("未识别到明细")
-        if self.total is None:
-            warnings.append("未识别到价税合计")
-            return warnings
-        if abs((self.amount_total or 0) + (self.tax_total or 0) - self.total) > 0.02:
-            warnings.append("金额合计+税金合计不等于价税合计")
-        if abs(self.sum_amount() - (self.amount_total or 0)) > 0.02:
-            warnings.append("明细金额之和与金额合计不一致")
-        if abs(self.sum_tax() - (self.tax_total or 0)) > 0.02:
-            warnings.append("明细税额之和与税金合计不一致")
+        warnings.extend(self.money_errors())
         for it in self.items:
             if not it.name:
                 warnings.append(f"第{it.index}行缺少材料名称")
@@ -1058,12 +1207,18 @@ class Invoice:
                 warnings.append(f"第{it.index}行缺少金额")
             if not it.unit:
                 warnings.append(f"第{it.index}行缺少单位")
-            if it.amount is not None and it.amount < 0:
+            if it.amount is not None and math.isfinite(it.amount) and it.amount < 0:
                 warnings.append(f"第{it.index}行为负数，请核对是否为优惠行")
-            if it.amount is not None and it.tax is not None and it.rate:
-                if abs(it.amount * it.rate - it.tax) > 0.03:
-                    warnings.append(f"第{it.index}行金额×税率与税额不一致")
-        return warnings
+            if it.amount is not None and it.rate is not None:
+                try:
+                    expected = calculated_tax(it.amount, it.rate)
+                    if it.tax is None:
+                        warnings.append(f"第{it.index}行按税率计算税额为 {expected:.2f}，请核对票面")
+                    elif abs(expected - cents(it.tax)) > Decimal("0.03"):
+                        warnings.append(f"第{it.index}行金额×税率与税额不一致")
+                except ValueError:
+                    pass  # Non-finite or missing values already have field-specific errors.
+        return list(dict.fromkeys(warnings))
 
 
 class ParseError(Exception):
@@ -1086,13 +1241,25 @@ def _same_item(a: LineItem, b: LineItem) -> bool:
 
 
 def merge_discount_lines(invoice: Invoice) -> Invoice:
-    """把负数优惠行合并到前面的正数商品行，最终只保留净额明细。"""
+    """合并可抵扣的优惠，独立负数行保留原金额和税额。"""
     if not invoice.items:
         return invoice
     for item in invoice.items:
-        if (item.unit_price or 0) < -0.005 and (item.amount or 0) >= 0:
-            item.unit_price = round(item.amount / item.qty, 6) if item.qty else item.amount
-    is_discount = lambda it: (it.amount or 0) < -0.005 or (it.tax or 0) < -0.005
+        values = (item.amount, item.tax, item.qty, item.rate, item.unit_price)
+        if item.amount is None or item.tax is None or any(
+            value is not None and not math.isfinite(value) for value in values
+        ):
+            return invoice
+
+    for item in invoice.items:
+        if item.unit_price is not None and cents(item.unit_price) < 0 and cents(item.amount) >= 0:
+            item.unit_price = item.amount
+            if item.qty:
+                item.unit_price = float(round(Decimal(str(item.amount)) / Decimal(str(item.qty)), 6))
+
+    def is_discount(it):
+        return cents(it.amount) < 0 or cents(it.tax) < 0
+
     if not any(is_discount(it) for it in invoice.items):
         return invoice
 
@@ -1113,18 +1280,14 @@ def merge_discount_lines(invoice: Invoice) -> Invoice:
                 if (prev.amount or 0) >= 0:
                     target = prev
                     break
-        if target is None:
-            invoice.warnings.append(f"第{item.index}行是负数优惠，但前面没有可合并的商品行，已忽略")
+        if target is None or cents(target.amount) + cents(item.amount) < 0:
+            kept.append(item)
+            invoice.warnings.append(f"第{item.index}行负数明细单独保留，请核对")
             continue
-        target.amount = round((target.amount or 0.0) + (item.amount or 0.0), 2)
-        if item.tax is not None:
-            target.tax = round((target.tax or 0.0) + item.tax, 2)
-        if target.amount < -0.005:
-            invoice.warnings.append(f"第{item.index}行优惠合并后金额仍为负数，已忽略该商品行")
-            kept.remove(target)
-            continue
+        target.amount = cents(target.amount) + cents(item.amount)
+        target.tax = cents(target.tax) + cents(item.tax)
         if target.qty:
-            target.unit_price = round(target.amount / target.qty, 6)
+            target.unit_price = float(round(target.amount / Decimal(str(target.qty)), 6))
         else:
             target.unit_price = target.amount
         invoice.warnings.append(f"第{item.index}行优惠已合并到第{target.index}行")
@@ -1148,16 +1311,19 @@ def parse_invoice(
         raise ParseError("未识别到发票表格表头")
     ranges = col_ranges(headers)
     header_bottom = max(b["cy"] for b in headers.values()) + 2.0
-    qr = parse_qr_payload(qr_payloads[0] if qr_payloads else "")
+    qr_fields = [parse_qr_payload(payload) for payload in qr_payloads]
+    qr = qr_fields[0] if qr_fields else {}
     total = qr.get("total")
-    number = qr.get("number", "")
-    date = qr.get("date", "")
-    if not number:
-        number = ocr_invoice_number(boxes)
-    if not date:
-        date = ocr_invoice_date(boxes)
+    printed_number = ocr_invoice_number(boxes)
+    number = qr.get("number") or printed_number
+    dates = _labelled_invoice_dates(boxes)
+    for fields in qr_fields:
+        if fields.get("date") and (not printed_number or fields["number"] == printed_number):
+            dates.add(fields["date"])
+    invoice_date = _unique_invoice_date(dates)
+    printed_total = invoice_total_from_boxes(boxes)
     if total is None:
-        total = invoice_total_from_boxes(boxes)
+        total = printed_total
 
     price_total_ys = [b["y0"] for b in boxes if "价税合计" in norm_text(b["t"])]
     small_ys = [b["y0"] for b in boxes if "小写" in norm_text(b["t"])]
@@ -1189,84 +1355,45 @@ def parse_invoice(
                 return True
         return False
 
-    totals_box = None
-    tax_total = None
-    currency_amounts = [b for b in amount_boxes if ("¥" in b["t"] or "￥" in b["t"])]
+    # A summary tax must come from the summary row itself. Looking for a
+    # numerically convenient value can select a tax from the last detail row.
+    def aligned(left, right):
+        return abs(left["cy"] - right["cy"]) <= max(4, (left["h"] + right["h"]) / 2)
 
-    def matching_tax(amount_box):
-        value = parse_num(amount_box["t"])
-        if value is None:
-            return None, None
-        near = [b for b in tax_boxes if abs(b["cy"] - amount_box["cy"]) <= 45]
-        if total is not None:
-            best = None
-            for t in near:
-                tv = parse_num(t["t"])
-                if tv is None:
-                    continue
-                err = abs(value + tv - total)
-                if best is None or err < best[0]:
-                    best = (err, tv)
-            if best and best[0] <= 0.03:
-                return value, best[1]
-            if abs(value - total) <= 0.02:
-                return value, 0.0
-            return None, None
-        if near:
-            return value, parse_num(max(near, key=lambda b: b["cy"])["t"])
-        return value, None
+    labels = _subtotal_labels(boxes, top=header_bottom, bottom=table_bottom, right=ranges["qty"][0])
+    summary = max(labels, key=lambda b: b["cy"], default=None)
+    if summary is None:
+        unlabelled = [b for b in amount_boxes if not has_item_label(b["cy"])]
+        currency = [b for b in unlabelled if _has_currency_prefix(b)]
+        summary = max(currency or unlabelled, key=lambda b: b["cy"], default=None)
 
-    if total is not None:
-        for b in sorted(currency_amounts, key=lambda x: -x["cy"]):
-            value, matched_tax = matching_tax(b)
-            if value is not None:
-                totals_box, tax_total = b, matched_tax
-                break
+    def summary_values(column):
+        return {parse_money(b["t"]) for b in column if summary is not None and aligned(b, summary)}
 
-    currency_no_label = [b for b in currency_amounts if not has_item_label(b["cy"])]
-    if totals_box is None and currency_no_label:
-        totals_box = max(currency_no_label, key=lambda b: b["cy"])
-    if totals_box is None:
-        for b in sorted(amount_boxes, key=lambda b: -b["cy"]):
-            if b["cy"] < table_bottom - 10 and not has_item_label(b["cy"]):
-                totals_box = b
-                break
-
-    amount_total = None
-    if totals_box is not None:
-        amount_total = parse_num(totals_box["t"])
-        totals_y = totals_box["cy"]
-        expected_tax = None
-        if total is not None and amount_total is not None:
-            expected_tax = round(total - amount_total, 2)
-        near_tax = [b for b in tax_boxes if abs(b["cy"] - totals_y) <= 45]
-        if tax_total is None and near_tax:
-            if expected_tax is not None:
-                good = [
-                    b
-                    for b in near_tax
-                    if parse_num(b["t"]) is not None
-                    and abs((parse_num(b["t"]) or 0) - expected_tax) <= 0.03
-                ]
-                if good:
-                    tax_total = parse_num(max(good, key=lambda b: b["cy"])["t"])
-            if tax_total is None and expected_tax is None:
-                tax_total = parse_num(max(near_tax, key=lambda b: b["cy"])["t"])
-        if tax_total is None:
-            tax_total = expected_tax
-    else:
-        totals_y = table_bottom
+    totals_y = summary["cy"] if summary else table_bottom
+    amount_values = summary_values(amount_boxes)
+    tax_values = summary_values(tax_boxes)
+    if labels and not amount_values and len(tax_values) == 1:
+        # Some layouts place the printed subtotal left of the detail amount
+        # column. The labelled summary row has no unit-price cell.
+        amount_values = summary_values([
+            b for b in boxes if ranges["price"][0] <= b["cx"] < ranges["price"][1]
+            and re.fullmatch(r"-?\d+\.\d{2}", clean_num(b["t"]))
+        ])
+    ambiguous_summary = len(amount_values) > 1 or len(tax_values) > 1
+    amount_total = next(iter(amount_values)) if len(amount_values) == 1 else None
+    tax_total = next(iter(tax_values)) if len(tax_values) == 1 else None
 
     item_bottom = min(totals_y, table_bottom) - 5
     anchors = []
     for b in amount_boxes:
-        if totals_box is not None and b is totals_box:
+        if summary is not None and aligned(b, summary):
             continue
         if b["cy"] >= item_bottom:
             continue
-        if "¥" in b["t"] or "￥" in b["t"]:
+        if _has_currency_prefix(b):
             continue
-        if totals_box is None and not has_item_label(b["cy"]):
+        if summary is None and not has_item_label(b["cy"]):
             continue
         anchors.append((b["cy"], b, parse_num(b["t"])))
     anchors.sort()
@@ -1346,12 +1473,16 @@ def parse_invoice(
         page=0,
         seller=seller,
         invoice_number=number,
-        invoice_date=date,
+        invoice_date=invoice_date,
+        date_sources={"invoice_date": "recognized"} if invoice_date else {},
+        invoice_date_candidates=tuple(sorted(dates)),
         amount_total=amount_total,
         tax_total=tax_total,
         total=total,
         qr_payloads=qr_payloads,
     )
+    if dates and not invoice_date:
+        invoice.warnings.append("开票日期待核对：" + " / ".join(sorted(dates)))
     unit_ocr = [None] * len(rows)
     unit_boxes = []
     for row in rows:
@@ -1370,16 +1501,17 @@ def parse_invoice(
                 unit_ocr[i] = ch
 
     for i, row in enumerate(rows):
-        amount = parse_num(anchors[i][1]["t"])
+        raw_amount = parse_money(anchors[i][1]["t"])
+        amount = float(raw_amount)  # Geometry/quantity recognition heuristics only.
         rate = None
         for b in row["rate"]:
             m = re.search(r"(\d+(?:\.\d+)?)\s*%", b["t"])
             if m:
-                rate = float(m.group(1)) / 100
+                rate = Decimal(m.group(1)) / 100
                 break
         tax = None
         for b in row["tax"]:
-            v = parse_num(b["t"])
+            v = parse_money(b["t"])
             if v is not None:
                 tax = v
                 break
@@ -1452,10 +1584,8 @@ def parse_invoice(
         if qty is None and price is None and amount is not None:
             qty = 1.0
             price = amount
-        if tax is None and amount is not None and rate is not None:
-            tax = _round2(amount * rate)
         if rate is None and amount and tax is not None:
-            r0 = tax / amount
+            r0 = float(tax / raw_amount)
             for cand in (0.13, 0.09, 0.06, 0.05, 0.03, 0.01, 0.0):
                 if abs(r0 - cand) < 0.01:
                     rate = cand
@@ -1522,7 +1652,7 @@ def parse_invoice(
             spec=spec,
             unit=unit,
             qty=qty,
-            amount=amount,
+            amount=raw_amount,
             tax=tax,
             rate=rate,
             unit_price=price,
@@ -1535,10 +1665,9 @@ def parse_invoice(
         for it in invoice.items:
             if it.rate is None and it.amount is not None:
                 it.rate = dominant
-            if it.tax is None and it.amount is not None and it.rate is not None:
-                it.tax = _round2(it.amount * it.rate)
     merge_discount_lines(invoice)
-    invoice.finalize_totals()
+    if not text_layer and not ambiguous_summary and printed_total is not None and total == printed_total:
+        invoice.fill_missing_subtotals()
     return invoice
 
 
@@ -1769,6 +1898,8 @@ def parse_text_invoice(words: Iterable[dict], qr_payloads: list[str], width: int
 
 def text_invoice_issues(invoice: Invoice) -> list[str]:
     issues = []
+    if not invoice.invoice_date:
+        issues.append("缺少已核实的开票日期")
     if not invoice.invoice_number:
         issues.append("缺少发票号码")
     if invoice.total is None:
@@ -1777,11 +1908,8 @@ def text_invoice_issues(invoice: Invoice) -> list[str]:
         issues.append("缺少明细")
     if not invoice.seller or _is_personal(invoice.seller) or _is_buyer(invoice.seller):
         issues.append("销售方未识别")
-    if invoice.items and abs(invoice.sum_amount() - (invoice.amount_total or 0)) > 0.06:
-        issues.append("明细金额与合计不一致")
-    if invoice.items and abs(invoice.sum_tax() - (invoice.tax_total or 0)) > 0.06:
-        issues.append("明细税额与合计不一致")
-    if any((it.amount or 0) < -0.005 for it in invoice.items):
+    issues.extend(invoice.money_errors())
+    if any(it.amount is not None and math.isfinite(it.amount) and it.amount < 0 for it in invoice.items):
         issues.append("明细仍有负数金额")
     return issues
 
@@ -1796,20 +1924,65 @@ def cross_validate_invoices(text_invoice: Invoice, ocr_invoice: Invoice) -> Invo
             used_ocr = True
     elif ocr_invoice.seller and ocr_invoice.seller != primary.seller:
         primary.warnings.append(f"文字层销售方与OCR不一致：{primary.seller} / {ocr_invoice.seller}")
-    for attr in ("invoice_number", "invoice_date"):
-        if not getattr(primary, attr) and getattr(ocr_invoice, attr):
+    if not primary.invoice_number and ocr_invoice.invoice_number:
+        primary.invoice_number = ocr_invoice.invoice_number
+        used_ocr = True
+    dates = set(primary.invoice_date_candidates)
+    if primary.invoice_date:
+        dates.add(primary.invoice_date)
+    if primary.invoice_number and ocr_invoice.invoice_number and primary.invoice_number != ocr_invoice.invoice_number:
+        primary.warnings.append("文字层与 OCR 票号不同，请人工核对开票日期")
+    else:
+        dates.update(ocr_invoice.invoice_date_candidates)
+        if ocr_invoice.invoice_date:
+            dates.add(ocr_invoice.invoice_date)
+    selected = _unique_invoice_date(dates)
+    if selected != primary.invoice_date:
+        used_ocr = True
+    if selected:
+        primary.date_sources["invoice_date"] = "recognized"
+    primary.invoice_date = selected
+    primary.invoice_date_candidates = tuple(sorted(dates))
+    if dates and not selected:
+        primary.warnings.append("开票日期待核对：" + " / ".join(sorted(dates)))
+    for attr in ("amount_total", "tax_total", "total"):
+        if (attr not in ocr_invoice.totals_from_lines and getattr(primary, attr) is None
+                and getattr(ocr_invoice, attr) is not None):
             setattr(primary, attr, getattr(ocr_invoice, attr))
             used_ocr = True
-    if primary.total is None and ocr_invoice.total is not None:
-        primary.total = ocr_invoice.total
-        primary.amount_total = ocr_invoice.amount_total
-        primary.tax_total = ocr_invoice.tax_total
-        used_ocr = True
     if not primary.items and ocr_invoice.items:
         primary.items = ocr_invoice.items
         used_ocr = True
+    if ocr_invoice.totals_from_lines and primary.total == ocr_invoice.total:
+        # Derived OCR fields describe the OCR lines. Compare with the lines
+        # retained from the text engine so a different split cannot be hidden.
+        if (not primary.invoice_number or not ocr_invoice.invoice_number
+                or primary.invoice_number == ocr_invoice.invoice_number):
+            try:
+                matching_lines = (primary.sum_amount() == ocr_invoice.sum_amount()
+                                  and primary.sum_tax() == ocr_invoice.sum_tax())
+            except ValueError:
+                matching_lines = False
+            if matching_lines:
+                used_ocr |= primary.fill_missing_subtotals()
     primary.engine = "text+ocr" if used_ocr else MODE_TEXT
     return primary
+
+
+def batch_date_errors(invoices: list[Invoice], *, require_confirmation=True) -> list[str]:
+    return [
+        f"#{index} {inv.invoice_number or inv.sheet_name}: {error}"
+        for index, inv in enumerate(invoices, 1)
+        for error in inv.date_errors(require_confirmation=require_confirmation)
+    ]
+
+
+def batch_money_errors(invoices: list[Invoice]) -> list[str]:
+    return [
+        f"#{index} {inv.invoice_number or inv.sheet_name}: {error}"
+        for index, inv in enumerate(invoices, 1)
+        for error in inv.money_errors()
+    ]
 
 
 @dataclass
@@ -1817,6 +1990,7 @@ class ProcessResult:
     invoices: list[Invoice] = field(default_factory=list)
     skipped: list[dict] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
+    input_files: list[Path] = field(default_factory=list)
 
 
 class PageSkip(Exception):
@@ -1897,7 +2071,7 @@ def process_inputs(
     if mode not in VALID_MODES:
         raise ValueError(f"未知识别模式: {mode}")
     files = collect_input_files(paths, recursive)
-    result = ProcessResult()
+    result = ProcessResult(input_files=files)
     if not files:
         result.logs.append("没有找到 PDF 或图片文件")
         return result
@@ -1986,8 +2160,6 @@ def process_inputs(
                 fatal = (
                     text_invoice is None
                     or not text_invoice.invoice_number
-                    or not text_invoice.items
-                    or text_invoice.total is None
                 )
                 if fatal:
                     reason = "强制文字层模式：" + ("；".join(text_issues) or "解析失败")
@@ -2107,8 +2279,7 @@ def process_inputs(
         if invoice.invoice_number:
             seen_numbers.add(invoice.invoice_number)
         seen_signatures.add(signature)
-        invoice.warnings = list(dict.fromkeys(invoice.warnings + invoice.validate()))
-        invoice.status = "ok" if not invoice.warnings else "warning"
+        invoice.status = "warning" if invoice.validate() else "ok"
         result.invoices.append(invoice)
         result.logs.append(
             f"{label}: {invoice.seller or '未知销售方'} {invoice.invoice_number or ''} "
@@ -2153,7 +2324,7 @@ def learn_from_folder(folder: str) -> tuple[int, int, list[str]]:
     aliases = {}
     logs = []
     root = Path(folder)
-    files = sorted(
+    files = [root] if root.is_file() else sorted(
         [p for p in root.rglob("*.xls") if p.is_file() and "入库单" in p.name],
         key=lambda p: natural_key(str(p)),
     )
@@ -2180,7 +2351,7 @@ def learn_from_folder(folder: str) -> tuple[int, int, list[str]]:
             if m and m.group(1).strip():
                 aliases[seller] = m.group(1).strip()
             total_row = None
-            for r in range(3, min(sheet.nrows, 80)):
+            for r in range(3, sheet.nrows):
                 try:
                     if str(sheet.cell_value(r, 2)).strip() == "合计":
                         total_row = r

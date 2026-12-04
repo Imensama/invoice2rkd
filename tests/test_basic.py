@@ -63,8 +63,8 @@ def main():
                 unit_price=100.0,
             ),
         ],
-        arrival_date="2026.11.01",
-        stock_date="2026.11.01",
+        arrival_date="2026.10.30",
+        stock_date="2026.10.31",
     )
     assign_sheet_names([invoice])
     assert invoice.sheet_name == "示例供应商1695"
@@ -134,8 +134,8 @@ def test_discount_merge():
     merge_discount_lines(inv)
     assert len(inv.items) == 1
     item = inv.items[0]
-    assert abs(item.amount - 255.22) < 0.001
-    assert abs(item.tax - 33.18) < 0.001
+    assert str(item.amount) == "255.22"
+    assert str(item.tax) == "33.18"
     assert abs(item.unit_price - 127.61) < 0.001
     assert item.qty == 2
     assert item.amount >= 0 and item.unit_price >= 0
@@ -178,10 +178,10 @@ def test_seller_selection():
     width = 609
     merged = [
         _box("名称：个人", 26, 85, 97, 106),
-        _box("名称：北京京东工业品贸易有限公司", 325, 460, 97, 106),
+        _box("名称：青杉测试工业品贸易有限公司", 325, 460, 97, 106),
         _box("名称：个人", 26, 85, 120, 129),
     ]
-    assert seller_from_boxes(merged, width) == "北京京东工业品贸易有限公司"
+    assert seller_from_boxes(merged, width) == "青杉测试工业品贸易有限公司"
 
     split = [
         _box("购", 26, 35, 87, 96),
@@ -193,10 +193,10 @@ def test_seller_selection():
         _box("名", 325, 334, 97, 106),
         _box("称", 339, 348, 97, 106),
         _box(":", 348, 354, 101, 110),
-        _box("北京京东工业品贸易有限公司", 356, 460, 97, 105),
+        _box("青杉测试工业品贸易有限公司", 356, 460, 97, 105),
         _box("下载次数：1", 587, 596, 90, 141),
     ]
-    assert seller_from_boxes(split, width) == "北京京东工业品贸易有限公司"
+    assert seller_from_boxes(split, width) == "青杉测试工业品贸易有限公司"
 
     buyer_only = [
         _box("名称：个人", 26, 85, 97, 106),

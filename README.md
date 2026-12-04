@@ -15,10 +15,9 @@ If you have to copy item names, specs, quantities, unit prices and tax into a fi
 
 > **Strong recommendation: scan at 600 dpi.** Low-resolution scans (150/200 dpi) significantly increase OCR errors in table lines, small text, numbers and discount lines. Electronic invoices with a PDF text layer are not affected.
 
-![screenshot](docs/screenshot.png)
 
 > Windows 10/11 · fully offline · MIT License  
-> Current v1.3.1: Chinese/English UI, PDF text layer + OCR for scans, discount-line merging, company settings. Detail rows follow the actual item count; the total row follows immediately.
+> Current v1.4.0: stricter invoice reconciliation, OCR subtotal fixes, resumable batches, and fixed-width continuous-paper receipts.
 
 ---
 
@@ -46,21 +45,21 @@ Built for procurement, finance, warehouse and admin staff who process invoices i
 - **Chinese/English UI switch**; Excel and printed receipts remain in Chinese.
 - Review and edit invoice fields and line items before exporting.
 - One worksheet per invoice; sheet name = seller alias + total (with `-MMDD` if duplicated).
-- Print layout: 286 paper (9.5×5.5 in), portrait, fit 1×1, margins 0.2/0.4 in, empty header/footer.
+- Print layout uses 286 paper (9.5 × 5.5 in), fixed column widths and 58% scaling, with 0.2 in side margins and 0.4 in top and bottom margins.
 - “Learn History” imports previous receipts to improve item/unit/spec matching; stored locally only.
 
 ---
 
 ## Quick start (portable)
 
-1. Download the portable zip (`invoice2rkd-v1.3.1-portable.zip`) from **Releases**.
+1. Download the portable zip (`invoice2rkd-v1.4.0-portable.zip`) from **Releases**.
 2. Extract it and run `入库单生成器\入库单生成器.exe` (keep the `_internal` folder next to the exe).
 3. Click **Company Settings** (top right), fill in the receipt title and buyer company name, save.
 4. Drag invoice PDFs/images into the left list, or click **Add PDF/Images**.
 5. Leave the mode at **Auto (recommended)**: electronic invoices use the text layer; scans use OCR.
 6. Click **Start**.
 7. Select an invoice on the left and review it under **Details & Fields**.
-8. Set year/month and output path, then click **Generate Excel**.
+8. Select an output root and review estimated dates, then click **Generate Excel**.
 
 No Python is required. Excel is only needed for the optional “export PDF to check layout” step.
 
@@ -104,8 +103,7 @@ No need to edit `data/company.json` or rebuild the app.
 - Sheet name = seller alias + total; duplicates get `-MMDD`.
 - Columns: No. / Item / Spec / Unit / Qty / Unit Price / Unit Price incl. tax (hidden) / Amount / Tax / Total / Arrival Date / Stock Date / Remark.
 - Total row: amount + tax = total = invoice total; serial = item count + 1.
-- Print: 286 paper, portrait, 1×1, 0.2/0.4 in margins.
-- Example: [examples/示例-入库单.xls](examples/示例-入库单.xls) (fictional data only).
+- Print uses 286 paper, fixed widths, and up to 22 item rows per page.
 
 ---
 
@@ -155,7 +153,6 @@ Output: `dist\入库单生成器\`. Zip the folder for distribution.
 - Everything runs locally; no cloud API, no API key.
 - OCR cache, previews, language setting, company setting and learning data live in `%LOCALAPPDATA%\Invoice2RKD\`.
 - **Do not commit real invoices, generated `.xls`, `data/catalog.json`, `示例输出/` or `dist/` to GitHub.**
-- `examples/示例-入库单.xls` contains fictional data only.
 
 ---
 

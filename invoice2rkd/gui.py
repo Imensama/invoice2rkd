@@ -3,12 +3,13 @@ from __future__ import annotations
 import os
 import queue
 import threading
-import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageTk
 
@@ -19,15 +20,20 @@ try:
 except Exception:
     DND_AVAILABLE = False
 
+from .batch import Batch
+from .dates import confirm, edit_date, prepare_dates, summary
 from .core import (
     IMAGE_EXTS,
     PDF_EXTS,
+    RESOURCES,
     USER_DIR,
     Invoice,
     LineItem,
     ProcessResult,
     alias_for,
     amount_to_text,
+    batch_date_errors,
+    batch_money_errors,
     assign_sheet_names,
     collect_input_files,
     company_needs_setup,
@@ -37,7 +43,6 @@ from .core import (
     process_inputs,
     save_company,
 )
-from .excel_writer import export_pdf_and_check, verify_workbook, write_workbook
 from .i18n import EN, get_language, help_text, set_language, tr, tr_runtime
 
 
@@ -51,13 +56,20 @@ def _float_or_none(text: str) -> Optional[float]:
         return None
 
 
-def _rate_or_none(text: str) -> Optional[float]:
+def _money_or_none(text: str) -> Optional[Decimal]:
+    try:
+        return Decimal(text.strip().replace(",", "").replace("，", ""))
+    except InvalidOperation:
+        return None
+
+
+def _rate_or_none(text: str) -> Optional[Decimal]:
     text = (text or "").strip().replace("%", "")
     if not text:
         return None
     try:
-        return float(text) / 100.0
-    except ValueError:
+        return Decimal(text) / 100
+    except InvalidOperation:
         return None
 
 
@@ -127,9 +139,12 @@ class App(_AppBase):
         self.stop_event = threading.Event()
         self.msg_queue = queue.Queue()
         self._polling = False
+        self.batch = None
+        self.last_output = ""
+        self.batch_name = tk.StringVar()
+        self.date_note = tk.StringVar()
+        self.want_pdf = tk.BooleanVar()
         self.output_path = tk.StringVar()
-        self.year_var = tk.StringVar(value=str(time.localtime().tm_year))
-        self.month_var = tk.StringVar(value=str(time.localtime().tm_mon))
         self.arrival_var = tk.StringVar()
         self.stock_var = tk.StringVar()
         self.progress_var = tk.DoubleVar(value=0)
@@ -143,6 +158,7 @@ class App(_AppBase):
         self.total_var = tk.StringVar()
         self.amount_var = tk.StringVar()
         self.tax_var = tk.StringVar()
+        self.subtotal_note = tk.StringVar()
         self.alias_var = tk.StringVar()
         self.inv_arrival_var = tk.StringVar()
         self.inv_stock_var = tk.StringVar()
@@ -158,8 +174,7 @@ class App(_AppBase):
         self._build_ui()
         self._apply_language()
         if initial_inputs:
-            self.inputs = list(initial_inputs)
-            self._guess_output()
+            self._add_paths(initial_inputs)
         self.report_callback_exception = self._report_callback_exception
         self.bind_all("<Control-r>", lambda event: self.start_process())
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -201,28 +216,33 @@ class App(_AppBase):
         )
         self.recognize_button.grid(row=0, column=3, padx=(12, 6), sticky="ns")
         ttk.Button(toolbar, text="停止", command=self.stop_process).grid(row=0, column=4, padx=4)
-        ttk.Button(toolbar, text="学习历史入库单", command=self.learn_history).grid(row=0, column=6, padx=(12, 4))
+        learn = ttk.Menubutton(toolbar, text="学习历史入库单")
+        menu = tk.Menu(learn, tearoff=False)
+        menu.add_command(label=tr("学习一个入库单文件"), command=lambda: self.learn_history(single_file=True))
+        menu.add_command(label=tr("学习文件夹"), command=self.learn_history)
+        learn.configure(menu=menu)
+        learn.grid(row=0, column=6, padx=(12, 4))
         ttk.Button(toolbar, text="使用说明", command=self.show_help).grid(row=0, column=5, padx=4)
 
-        ttk.Label(toolbar, text="输出:").grid(row=0, column=7, padx=(16, 2))
+        ttk.Label(toolbar, text="输出根目录").grid(row=0, column=7, padx=(16, 2))
         ttk.Entry(toolbar, textvariable=self.output_path, width=52).grid(row=0, column=8, columnspan=4, sticky="ew")
         ttk.Button(toolbar, text="浏览", command=self.browse_output).grid(row=0, column=12, padx=4)
         ttk.Button(toolbar, text="默认路径", command=self._guess_output).grid(row=0, column=13, padx=4)
 
-        ttk.Label(toolbar, text="年").grid(row=1, column=0, pady=(6, 0))
-        ttk.Entry(toolbar, textvariable=self.year_var, width=6).grid(row=1, column=1, sticky="w", pady=(6, 0))
-        ttk.Label(toolbar, text="月").grid(row=1, column=2, pady=(6, 0))
-        ttk.Entry(toolbar, textvariable=self.month_var, width=4).grid(row=1, column=3, sticky="w", pady=(6, 0))
         ttk.Label(toolbar, text="到货日期").grid(row=1, column=4, padx=(16, 2), pady=(6, 0))
         ttk.Entry(toolbar, textvariable=self.arrival_var, width=13).grid(row=1, column=5, pady=(6, 0))
         ttk.Label(toolbar, text="入库日期").grid(row=1, column=6, padx=(12, 2), pady=(6, 0))
         ttk.Entry(toolbar, textvariable=self.stock_var, width=13).grid(row=1, column=7, pady=(6, 0))
         ttk.Button(toolbar, text="应用到全部", command=self.apply_dates_all).grid(row=1, column=8, padx=4, pady=(6, 0))
-        ttk.Label(toolbar, text="留空 = 开票日期").grid(row=1, column=9, columnspan=3, padx=4, pady=(6, 0))
+        ttk.Label(toolbar, text="批量留空保留原值").grid(row=1, column=9, columnspan=3, padx=4, pady=(6, 0))
         ttk.Button(toolbar, text="生成 Excel", command=self.generate_excel).grid(row=1, column=12, padx=4, pady=(6, 0))
         ttk.Button(toolbar, text="打开输出", command=self.open_output).grid(row=1, column=13, padx=4, pady=(6, 0))
         ttk.Button(toolbar, text="公司设置", command=self.edit_company).grid(row=1, column=14, padx=(12, 4), pady=(6, 0))
 
+        ttk.Label(toolbar, text="批次名称").grid(row=2, column=0, columnspan=2)
+        ttk.Entry(toolbar, textvariable=self.batch_name).grid(row=2, column=2, columnspan=3)
+        ttk.Button(toolbar, text="恢复批次", command=self.restore_batch).grid(row=2, column=5)
+        ttk.Checkbutton(toolbar, text="同时生成版式检查 PDF", variable=self.want_pdf).grid(row=2, column=6, columnspan=3)
         progress_frame = ttk.Frame(self, padding=(8, 0))
         progress_frame.grid(row=1, column=0, sticky="ew")
         progress_frame.columnconfigure(0, weight=1)
@@ -340,8 +360,10 @@ class App(_AppBase):
         ttk.Entry(fields, textvariable=self.inv_arrival_var, width=14).grid(row=2, column=3, sticky="w", padx=4, pady=2)
         ttk.Label(fields, text="入库时间").grid(row=2, column=4, sticky="e", padx=4, pady=2)
         ttk.Entry(fields, textvariable=self.inv_stock_var, width=14).grid(row=2, column=5, sticky="w", padx=4, pady=2)
+        ttk.Label(fields, textvariable=self.date_note).grid(row=3, column=0, columnspan=7, sticky="w")
+        ttk.Label(fields, textvariable=self.subtotal_note).grid(row=4, column=0, columnspan=7, sticky="w")
         ttk.Button(fields, text="应用发票修改", command=self.apply_invoice_edits).grid(row=0, column=6, padx=4)
-        ttk.Button(fields, text="按明细重算合计", command=self.recalc_invoice).grid(row=1, column=6, padx=4)
+        ttk.Button(fields, text="查看明细合计", command=self.recalc_invoice).grid(row=1, column=6, padx=4)
         fields.columnconfigure(6, weight=0)
 
         item_frame = ttk.LabelFrame(detail_tab, text="明细行（双击选择，编辑后点“应用行修改”）", padding=4)
@@ -396,6 +418,8 @@ class App(_AppBase):
         ttk.Button(edit, text="应用行修改", command=self.apply_item_edits).grid(row=1, column=7, padx=4)
         ttk.Button(edit, text="添加行", command=self.add_item).grid(row=1, column=8, padx=4)
         ttk.Button(edit, text="删除行", command=self.delete_item).grid(row=1, column=9, padx=4)
+        ttk.Button(edit, text="入库简称", command=self.edit_receipt_labels).grid(
+            row=2, column=7, columnspan=3, sticky="e", padx=4, pady=(3, 0))
 
         log_tab = ttk.Frame(right, padding=6)
         right.add(log_tab, text="日志/警告")
@@ -588,25 +612,31 @@ class App(_AppBase):
         return "已添加 " + " + ".join(parts) + " — 点上方“开始识别”"
 
     def _add_paths(self, paths, source: str = "添加") -> int:
-        added = 0
+        if self._polling:
+            messagebox.showwarning(tr("提示"), tr("正在识别，请先停止"))
+            return 0
+        selected = []
         unsupported = []
         for raw in paths:
-            p = Path(raw)
-            if not p.exists():
-                continue
-            if p.is_dir():
-                if str(p) not in self.inputs:
-                    self.inputs.append(str(p))
-                    added += 1
-            elif p.suffix.lower() in (IMAGE_EXTS | PDF_EXTS):
-                if str(p) not in self.inputs:
-                    self.inputs.append(str(p))
-                    added += 1
+            path = Path(raw)
+            if path.is_dir() or (path.is_file() and path.suffix.lower() in (IMAGE_EXTS | PDF_EXTS)):
+                if str(path) not in selected:
+                    selected.append(str(path))
             else:
-                unsupported.append(p.name)
+                unsupported.append(path.name)
+        added = len(selected)
         en = get_language() == "en"
         if added:
-            self._guess_output()
+            root = self.output_path.get().strip()
+            self.clear_inputs()
+            self.inputs = selected
+            self._start_batch()
+            self.result.input_files = collect_input_files(selected)
+            if root:
+                self.output_path.set(root)
+            else:
+                self._guess_output()
+            self._save_batch()
             self.status_var.set(
                 f"Added {len(self.inputs)} input(s)" if en else f"已添加 {len(self.inputs)} 个输入"
             )
@@ -671,10 +701,19 @@ class App(_AppBase):
             self._add_paths([folder], "添加文件夹")
 
     def clear_inputs(self):
-        if self.worker and self.worker.is_alive():
+        if self.worker and (self.worker.is_alive() or self._polling):
             messagebox.showwarning(tr("提示"), tr("正在识别，请先停止"))
             return
+        self._save_batch()
+        self.batch = None
+        self.last_output = ""
+        self.batch_name.set("")
+        self.date_note.set("")
+        self.subtotal_note.set("")
         self.inputs = []
+        for control in (self.arrival_var, self.stock_var, self.date_var,
+                        self.inv_arrival_var, self.inv_stock_var, self.output_path):
+            control.set("")
         self.result = ProcessResult()
         self.invoices = []
         self.current_index = -1
@@ -686,26 +725,70 @@ class App(_AppBase):
         self.update_banner(self._input_summary())
 
     def _guess_output(self):
-        if not self.inputs:
-            return
-        p = Path(self.inputs[0])
-        base = p if p.is_dir() else p.parent
-        try:
-            year = int(self.year_var.get())
-            month = int(self.month_var.get())
-        except ValueError:
-            year, month = time.localtime().tm_year, time.localtime().tm_mon
-        self.output_path.set(str(base / f"{year}年{month}月份入库单.xls"))
+        base = Path(self.inputs[0]) if self.inputs else Path.cwd()
+        self.output_path.set(str((base if base.is_dir() else base.parent) / "output"))
 
     def browse_output(self):
-        path = filedialog.asksaveasfilename(
-            title=tr("保存入库单"),
-            defaultextension=".xls",
-            filetypes=[("Excel 97-2003", "*.xls")],
-            initialfile=Path(self.output_path.get()).name if self.output_path.get() else "入库单.xls",
-        )
+        path = filedialog.askdirectory(title="选择批次输出根目录")
         if path:
             self.output_path.set(path)
+
+    def _start_batch(self):
+        self.batch = Batch.create()
+        self.batch_name.set(self.batch.job_id)
+        self.append_log(f"批次 ID {self.batch.job_id}")
+
+    def _save_batch(self):
+        if self.batch:
+            self.batch.preferred_root = self.output_path.get()
+            self.batch.result = self.result
+            self.batch.result.invoices = self.invoices
+            self.batch.name = self.batch_name.get() or self.batch.job_id
+            self.batch.save()
+
+    def restore_batch(self):
+        if self._polling:
+            return
+        key = simpledialog.askstring("恢复批次", "输入本机批次 ID")
+        if not key:
+            return
+        try:
+            self._save_batch()
+        except ValueError as exc:
+            if not messagebox.askyesno("恢复批次", f"{exc}\n放弃当前窗口的修改并读取本地草稿？", default="no"):
+                return
+        batch = Batch.load(key.strip())
+        self.batch = None
+        self.clear_inputs()
+        self.batch = batch
+        self.batch_name.set(batch.name)
+        self.inputs = [str(p) for p in batch.result.input_files]
+        self.output_path.set(batch.preferred_root)
+        self._on_process_done(batch.result)
+        if batch.output_dir:
+            self.output_path.set(str(Path(batch.output_dir).parent))
+            versions = batch.revisions()
+            if versions:
+                self.last_output = str(versions[-1] / f"Invoice2RKD_{versions[-1].name}.xls")
+        self.append_log(f"已恢复 {batch.job_id}")
+
+    def _confirm_estimates(self, text):
+        dialog = tk.Toplevel(self)
+        dialog.title("确认本批系统估算日期")
+        view = ScrolledText(dialog, width=85, height=18)
+        view.pack(fill="both", expand=True)
+        view.insert("1.0", text)
+        view.configure(state="disabled")
+        accepted = tk.BooleanVar(value=False)
+        def accept():
+            accepted.set(True)
+            dialog.destroy()
+        ttk.Button(dialog, text="确认以上估算", command=accept).pack(side="right")
+        ttk.Button(dialog, text="返回修改", command=dialog.destroy).pack(side="right")
+        dialog.transient(self)
+        dialog.grab_set()
+        self.wait_window(dialog)
+        return accepted.get()
 
     def edit_company(self):
         company = get_company()
@@ -758,6 +841,9 @@ class App(_AppBase):
             return
         if not self.inputs:
             messagebox.showwarning(tr("提示"), tr("请先添加 PDF/图片或文件夹"))
+            return
+        if self.invoices:
+            messagebox.showinfo(tr("提示"), "本批已有识别结果，可直接修改或重试导出；重新导入会建立新批次。")
             return
         self.stop_event.clear()
         self.msg_queue = queue.Queue()
@@ -835,6 +921,9 @@ class App(_AppBase):
     def _on_process_done(self, res: ProcessResult):
         self.result = res
         self.invoices = res.invoices
+        for inv in self.invoices:
+            prepare_dates(inv)
+        self._save_batch()
         self.progress_var.set(100 if res.invoices else 0)
         self.status_var.set(
             tr_runtime(f"识别完成: {len(res.invoices)} 张发票，跳过 {len(res.skipped)} 页")
@@ -883,7 +972,7 @@ class App(_AppBase):
                     i + 1,
                     inv.seller,
                     inv.invoice_number,
-                    f"{inv.total:.2f}" if inv.total is not None else "",
+                    str(inv.total) if inv.total is not None else "",
                     len(inv.items),
                     status,
                     source,
@@ -903,12 +992,20 @@ class App(_AppBase):
         self.seller_var.set(inv.seller)
         self.number_var.set(inv.invoice_number)
         self.date_var.set(inv.invoice_date)
-        self.total_var.set("" if inv.total is None else f"{inv.total:.2f}")
-        self.amount_var.set("" if inv.amount_total is None else f"{inv.amount_total:.2f}")
-        self.tax_var.set("" if inv.tax_total is None else f"{inv.tax_total:.2f}")
+        self.total_var.set("" if inv.total is None else str(inv.total))
+        self.amount_var.set("" if inv.amount_total is None else str(inv.amount_total))
+        self.tax_var.set("" if inv.tax_total is None else str(inv.tax_total))
+        fields = {"amount_total": "金额合计", "tax_total": "税金合计"}
+        self.subtotal_note.set(tr("由明细补齐，请核对票面") + "  " +
+                               " / ".join(tr(fields[name]) for name in inv.totals_from_lines)
+                               if inv.totals_from_lines else "")
         self.alias_var.set(inv.seller_alias)
-        self.inv_arrival_var.set(inv.arrival_date or inv.invoice_date)
-        self.inv_stock_var.set(inv.stock_date or inv.invoice_date)
+        self.inv_arrival_var.set(inv.arrival_date)
+        self.inv_stock_var.set(inv.stock_date)
+        status = "已确认" if inv.estimates_confirmed else "待确认"
+        labels = {"recognized": "识别", "manual": "人工", "generated": f"系统估算·{status}"}
+        self.date_note.set("　".join(label + "：" + labels.get(inv.date_sources.get(field), "待填写")
+            for field, label in (("invoice_date", "开票"), ("stock_date", "入库"), ("arrival_date", "到货"))))
         self.preview.show(inv.image_path)
         self.refresh_items()
 
@@ -938,10 +1035,10 @@ class App(_AppBase):
                     it.unit,
                     "" if it.qty is None else f"{it.qty:g}",
                     "" if it.price is None else f"{it.price:.6g}",
-                    "" if it.amount is None else f"{it.amount:.2f}",
+                    "" if it.amount is None else str(it.amount),
                     "" if it.rate is None else f"{it.rate * 100:g}%",
-                    "" if it.tax is None else f"{it.tax:.2f}",
-                    "" if it.total is None else f"{it.total:.2f}",
+                    "" if it.tax is None else str(it.tax),
+                    "" if it.total is None else str(it.total),
                 ),
             )
 
@@ -954,19 +1051,24 @@ class App(_AppBase):
         inv = self.current_invoice()
         if not inv:
             return
+        previous_seller = inv.seller
         inv.seller = self.seller_var.get().strip()
         inv.invoice_number = self.number_var.get().strip()
-        inv.invoice_date = self.date_var.get().strip().replace("-", ".").replace("/", ".")
-        inv.total = _float_or_none(self.total_var.get())
-        inv.amount_total = _float_or_none(self.amount_var.get())
-        inv.tax_total = _float_or_none(self.tax_var.get())
-        inv.seller_alias = self.alias_var.get().strip() or alias_for(inv.seller)
-        inv.arrival_date = self.inv_arrival_var.get().strip() or inv.invoice_date
-        inv.stock_date = self.inv_stock_var.get().strip() or inv.invoice_date
-        if inv.total is not None and inv.amount_total is not None and inv.tax_total is None:
-            inv.tax_total = round(inv.total - inv.amount_total, 2)
-        if inv.total is not None and inv.tax_total is not None and inv.amount_total is None:
-            inv.amount_total = round(inv.total - inv.tax_total, 2)
+        edit_date(inv, "invoice_date", self.date_var.get().strip())
+        inv.total = _money_or_none(self.total_var.get())
+        for field, control in (("amount_total", self.amount_var), ("tax_total", self.tax_var)):
+            value = _money_or_none(control.get())
+            if field in inv.totals_from_lines and value != getattr(inv, field):
+                inv.totals_from_lines.remove(field)
+            setattr(inv, field, value)
+        alias = self.alias_var.get().strip()
+        if previous_seller != inv.seller and alias == alias_for(previous_seller):
+            alias = ""
+        inv.seller_alias = alias or alias_for(inv.seller)
+        edit_date(inv, "arrival_date", self.inv_arrival_var.get().strip())
+        edit_date(inv, "stock_date", self.inv_stock_var.get().strip())
+        prepare_dates(inv)
+        self._save_batch()
         assign_sheet_names(self.invoices)
         self.refresh_invoice_list()
         self.select_invoice(self.current_index)
@@ -976,13 +1078,15 @@ class App(_AppBase):
         inv = self.current_invoice()
         if not inv:
             return
-        inv.amount_total = inv.sum_amount()
-        inv.tax_total = inv.sum_tax()
-        inv.total = round(inv.amount_total + inv.tax_total, 2)
-        self.amount_var.set(f"{inv.amount_total:.2f}")
-        self.tax_var.set(f"{inv.tax_total:.2f}")
-        self.total_var.set(f"{inv.total:.2f}")
-        self.append_log("已按明细重算合计")
+        try:
+            amount, tax = inv.sum_amount(), inv.sum_tax()
+        except ValueError as exc:
+            messagebox.showerror(tr("生成失败"), str(exc))
+            return
+        messagebox.showinfo(tr("查看明细合计"),
+                            f"{tr('金额')}  {amount:.2f}\n{tr('税额')}  {tax:.2f}\n"
+                            f"{tr('价税合计')}  {amount + tax:.2f}")
+
 
     def on_item_select(self, event=None):
         sel = self.item_tree.selection()
@@ -1000,9 +1104,9 @@ class App(_AppBase):
         self.item_spec_var.set(it.spec)
         self.item_unit_var.set(it.unit)
         self.item_qty_var.set("" if it.qty is None else f"{it.qty:g}")
-        self.item_amount_var.set("" if it.amount is None else f"{it.amount:.2f}")
+        self.item_amount_var.set("" if it.amount is None else str(it.amount))
         self.item_rate_var.set("" if it.rate is None else f"{it.rate * 100:g}")
-        self.item_tax_var.set("" if it.tax is None else f"{it.tax:.2f}")
+        self.item_tax_var.set("" if it.tax is None else str(it.tax))
         self.item_remark_var.set(it.remark)
 
     def apply_item_edits(self):
@@ -1018,33 +1122,86 @@ class App(_AppBase):
         if not (0 <= idx < len(inv.items)):
             return
         it = inv.items[idx]
-        it.name = self.item_name_var.get().strip()
-        it.spec = self.item_spec_var.get().strip()
+        name = self.item_name_var.get().strip()
+        spec = self.item_spec_var.get().strip()
+        if (name, spec) != (it.name, it.spec):
+            it.receipt_name, it.receipt_spec = name, spec
+        it.name, it.spec = name, spec
         it.unit = self.item_unit_var.get().strip() or infer_unit(inv.seller, it.name, it.spec, it.unit)
         it.qty = _float_or_none(self.item_qty_var.get())
-        it.amount = _float_or_none(self.item_amount_var.get())
+        it.amount = _money_or_none(self.item_amount_var.get())
         it.rate = _rate_or_none(self.item_rate_var.get())
-        it.tax = _float_or_none(self.item_tax_var.get())
+        it.tax = _money_or_none(self.item_tax_var.get())
         it.unit_price = None
         it.remark = self.item_remark_var.get().strip()
-        if it.tax is None and it.amount is not None and it.rate is not None:
-            it.tax = round(it.amount * it.rate, 2)
-        if it.rate is None and it.amount and it.tax is not None:
-            r = it.tax / it.amount
+        if it.rate is None and it.amount and it.amount.is_finite() and it.tax is not None and it.tax.is_finite():
+            r = float(it.tax / it.amount)
             for cand in (0.13, 0.09, 0.06, 0.05, 0.03, 0.01, 0.0):
                 if abs(r - cand) < 0.01:
                     it.rate = cand
                     break
         for j, other in enumerate(inv.items):
             other.index = j + 1
-        inv.finalize_totals()
-        self.amount_var.set(f"{inv.amount_total:.2f}" if inv.amount_total is not None else "")
-        self.tax_var.set(f"{inv.tax_total:.2f}" if inv.tax_total is not None else "")
-        self.total_var.set(f"{inv.total:.2f}" if inv.total is not None else "")
         self.refresh_items()
         self.item_tree.selection_set(str(idx))
         self.refresh_invoice_list()
+        self._save_batch()
         self.append_log(f"已应用第{idx + 1}行修改")
+
+    def edit_receipt_labels(self):
+        inv = self.current_invoice()
+        selection = self.item_tree.selection()
+        if not inv or not selection or not 0 <= int(selection[0]) < len(inv.items):
+            messagebox.showwarning(tr("提示"), tr("请先选择一行明细"))
+            return
+        item = inv.items[int(selection[0])]
+        current = item.receipt_pair(inv.seller)
+        dialog = tk.Toplevel(self)
+        dialog.title(tr("入库简称"))
+        dialog.transient(self)
+        fields = ttk.Frame(dialog, padding=12)
+        fields.pack(fill="both", expand=True)
+        fields.columnconfigure(1, weight=1)
+        ttk.Label(fields, text=tr("入库简称只用于导出，票面字段保留。")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        controls = []
+        for row, (label, original, value) in enumerate(zip(("材料名称", "规格型号"), (item.name, item.spec), current), 1):
+            ttk.Label(fields, text=tr(label)).grid(row=row * 2 - 1, column=0, sticky="w")
+            ttk.Label(fields, text=original or "—", wraplength=430).grid(row=row * 2 - 1, column=1, sticky="w")
+            entry = ttk.Entry(fields, width=50)
+            entry.insert(0, value)
+            entry.grid(row=row * 2, column=1, sticky="ew", pady=(1, 8))
+            controls.append(entry)
+
+        remember = tk.BooleanVar(master=dialog, value=False)
+        if inv.seller and item.name:
+            ttk.Checkbutton(fields, text=tr("以后对同一供应商的相同原始名称和规格沿用此简称"),
+                            variable=remember).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        def save():
+            name, spec = (entry.get().strip() for entry in controls)
+            if not name:
+                messagebox.showwarning(tr("提示"), tr("入库材料名称不能为空"), parent=dialog)
+                return
+            previous = item.receipt_name, item.receipt_spec
+            try:
+                if remember.get():
+                    RESOURCES.save_receipt_alias(inv.seller, item.name, item.spec, name, spec)
+                item.receipt_name, item.receipt_spec = name, spec
+                self._save_batch()
+            except (OSError, ValueError) as exc:
+                item.receipt_name, item.receipt_spec = previous
+                messagebox.showerror(tr("保存失败"), str(exc), parent=dialog)
+                return
+            dialog.destroy()
+
+        actions = ttk.Frame(fields)
+        actions.grid(row=6, column=0, columnspan=2, sticky="e")
+        ttk.Button(actions, text=tr("取消"), command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text=tr("保存"), command=save).pack(side="right", padx=4)
+        dialog.grab_set()
+        controls[0].focus_set()
+        dialog.wait_window()
 
     def add_item(self):
         inv = self.current_invoice()
@@ -1052,6 +1209,7 @@ class App(_AppBase):
             return
         inv.items.append(LineItem(index=len(inv.items) + 1))
         self.refresh_items()
+        self._save_batch()
         self.append_log("已添加一行明细")
 
     def delete_item(self):
@@ -1067,31 +1225,42 @@ class App(_AppBase):
             inv.items.pop(idx)
             for j, other in enumerate(inv.items):
                 other.index = j + 1
-            inv.finalize_totals()
             self.refresh_items()
             self.refresh_invoice_list()
+            self._save_batch()
             self.append_log(f"已删除第{idx + 1}行")
 
     def apply_dates_all(self):
         arrival = self.arrival_var.get().strip()
         stock = self.stock_var.get().strip()
         for inv in self.invoices:
-            inv.arrival_date = arrival or inv.invoice_date
-            inv.stock_date = stock or inv.invoice_date
+            if arrival:
+                edit_date(inv, "arrival_date", arrival)
+            if stock:
+                edit_date(inv, "stock_date", stock)
+        self._save_batch()
         if self.current_invoice():
+            self.select_invoice(self.current_index)
             self.inv_arrival_var.set(self.current_invoice().arrival_date)
             self.inv_stock_var.set(self.current_invoice().stock_date)
         if get_language() == "en":
-            self.append_log(f"Dates applied: arrival={arrival or 'invoice date'}, stock={stock or 'invoice date'}")
+            self.append_log(f"Dates applied: arrival={arrival or 'unchanged'}, stock={stock or 'unchanged'}")
         else:
-            self.append_log(f"已应用日期: 到货={arrival or '开票日期'}, 入库={stock or '开票日期'}")
+            self.append_log(f"已应用日期: 到货={arrival or '保留原值'}, 入库={stock or '保留原值'}")
 
     def add_manual_invoice(self):
+        if self.worker and self.worker.is_alive():
+            return
+        if not self.batch:
+            self._start_batch()
+            self._guess_output()
         inv = Invoice(source_file="", page=0, seller="", invoice_date="", total=None)
         inv.items = [LineItem(index=1)]
-        inv.arrival_date = self.arrival_var.get().strip()
-        inv.stock_date = self.stock_var.get().strip()
+        edit_date(inv, "arrival_date", self.arrival_var.get().strip())
+        edit_date(inv, "stock_date", self.stock_var.get().strip())
         self.invoices.append(inv)
+        prepare_dates(inv)
+        self._save_batch()
         assign_sheet_names(self.invoices)
         self.refresh_invoice_list()
         self.select_invoice(len(self.invoices) - 1)
@@ -1100,12 +1269,15 @@ class App(_AppBase):
     def show_help(self):
         messagebox.showinfo(tr("使用说明"), help_text())
 
-    def learn_history(self):
-        folder = filedialog.askdirectory(title=tr("选择历史入库单所在文件夹"))
-        if not folder:
+    def learn_history(self, *, single_file=False):
+        if single_file:
+            source = filedialog.askopenfilename(title=tr("学习一个入库单文件"), filetypes=[("Excel", "*.xls")])
+        else:
+            source = filedialog.askdirectory(title=tr("选择历史入库单所在文件夹"))
+        if not source:
             return
         try:
-            rows, aliases, logs = learn_from_folder(folder)
+            rows, aliases, logs = learn_from_folder(source)
             for line in logs:
                 self.append_log(line)
             self.append_log(f"学习完成: {rows} 条项目记录, {aliases} 个供应商别名")
@@ -1121,14 +1293,26 @@ class App(_AppBase):
             return
         self.apply_invoice_edits()
         for inv in self.invoices:
-            if not inv.arrival_date:
-                inv.arrival_date = self.arrival_var.get().strip() or inv.invoice_date
-            if not inv.stock_date:
-                inv.stock_date = self.stock_var.get().strip() or inv.invoice_date
+            prepare_dates(inv)
+        self._save_batch()
+        errors = batch_date_errors(self.invoices, require_confirmation=False)
+        if errors:
+            messagebox.showerror(tr("日期校验失败"), "\n".join(tr_runtime(e) for e in errors))
+            return
+        estimates = summary(self.invoices)
+        if estimates:
+            if not self._confirm_estimates(estimates):
+                return
+            confirm(self.invoices)
+            self._save_batch()
+            self.select_invoice(self.current_index)
+        errors = batch_money_errors(self.invoices)
+        if errors:
+            messagebox.showerror(tr("金额校验失败"), "\n".join(tr_runtime(e) for e in errors))
+            return
         assign_sheet_names(self.invoices)
         all_warnings = []
         for inv in self.invoices:
-            inv.finalize_totals()
             all_warnings.extend(f"{inv.sheet_name}: {tr_runtime(w)}" for w in inv.validate())
         if all_warnings:
             if get_language() == "en":
@@ -1150,37 +1334,14 @@ class App(_AppBase):
         if not out:
             messagebox.showwarning(tr("提示"), tr("请先设置输出路径"))
             return
-        if not out.lower().endswith(".xls"):
-            out += ".xls"
-            self.output_path.set(out)
         try:
-            info = write_workbook(self.invoices, out)
-        except Exception as e:
-            messagebox.showerror(tr("生成失败"), str(e))
+            out = str(self.batch.publish(out, check_pdf=self.want_pdf.get()))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(tr("生成失败"), str(exc))
             return
+        self.last_output = out
         self.update_banner(f"已生成：{out}", "success")
-        issues = verify_workbook(out, self.invoices)
-        if issues:
-            self.append_log(tr("自检发现问题:"))
-            for issue in issues:
-                self.append_log("  - " + issue)
-        else:
-            self.append_log(tr("自检: 金额/税金/价税合计核对通过"))
-        if get_language() == "en":
-            ask = f"Generated {info['sheets']} sheet(s):\n{out}\n\nExport PDF for layout check?"
-        else:
-            ask = f"已生成 {info['sheets']} 张工作表：\n{out}\n\n是否导出 PDF 做版式检查？"
-        if messagebox.askyesno(tr("生成完成"), ask):
-            pdf = str(Path(out).with_name(Path(out).stem + "-打印.pdf"))
-            ok, msg = export_pdf_and_check(out, pdf)
-            self.append_log((tr("PDF 检查: ") if ok else tr("PDF 检查失败: ")) + msg)
-            if ok:
-                open_pdf = "Open the PDF?" if get_language() == "en" else "是否打开 PDF？"
-                if messagebox.askyesno(tr("PDF 检查通过"), msg + "\n\n" + open_pdf):
-                    try:
-                        os.startfile(pdf)
-                    except Exception:
-                        pass
+        self.append_log(f"已生成 {out}")
         if messagebox.askyesno(tr("完成"), tr("是否打开生成的 Excel？")):
             try:
                 os.startfile(out)
@@ -1188,7 +1349,12 @@ class App(_AppBase):
                 pass
 
     def open_output(self):
-        path = self.output_path.get().strip()
+        path = self.last_output
+        if self.batch and len(self.batch.revisions()) > 1:
+            path = filedialog.askopenfilename(title="打开已发布版本", initialdir=self.batch.output_dir,
+                                              filetypes=[("Excel", "*.xls")])
+            if not path:
+                return
         if path and os.path.exists(path):
             try:
                 os.startfile(path)
@@ -1202,6 +1368,7 @@ class App(_AppBase):
             if not messagebox.askyesno(tr("退出"), tr("正在识别，确定退出吗？")):
                 return
             self.stop_event.set()
+        self._save_batch()
         self.destroy()
 
 
