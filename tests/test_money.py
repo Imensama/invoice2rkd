@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import xlrd
+import numpy as np
 
 from invoice2rkd import cli, excel_writer, gui, i18n
 from invoice2rkd.core import Invoice, LineItem, ProcessResult, cross_validate_invoices, merge_discount_lines, parse_invoice
@@ -23,7 +24,8 @@ def invoice():
 
 
 def page(line_tax="13.00", invoice_tax="13.00", gross="113.00", extra_boxes=(), qr_payloads=(),
-         invoice_amount="￥100.00", summary_label="合计", text_layer=False):
+         invoice_amount="￥100.00", summary_label="合计", text_layer=False,
+         item_name="材料", item_spec="A1", item_unit="件", image=None):
     boxes = []
     def cell(col, y, value):
         if value is not None:
@@ -31,14 +33,15 @@ def page(line_tax="13.00", invoice_tax="13.00", gross="113.00", extra_boxes=(), 
 
     for col, title in enumerate(("项目名称", "规格型号", "单位", "数量", "单价", "金额", "税率", "税额")):
         cell(col, 10, title)
-    for col, value in enumerate(("材料", "A1", "件", "1", "100", "100.00", "13%", line_tax)):
+    for col, value in enumerate((item_name, item_spec, item_unit, "1", "100", "100.00", "13%", line_tax)):
         cell(col, 55, value)
     cell(0, 85, summary_label)
     cell(5, 85, invoice_amount)
     cell(7, 85, invoice_tax)
     cell(0, 125, "价税合计（小写）")
     cell(7, 125, gross)
-    return parse_invoice([*boxes, *extra_boxes], list(qr_payloads), 850, 160, text_layer=text_layer)
+    return parse_invoice([*boxes, *extra_boxes], list(qr_payloads), 850, 160,
+                         text_layer=text_layer, image=image)
 
 
 class StrictMoney(unittest.TestCase):
@@ -46,6 +49,29 @@ class StrictMoney(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.out = Path(temp.name, "正式.xls")
+
+    def test_capacity_and_model_move_from_wrapped_description_to_empty_spec(self):
+        parts = [_box("测试气体9", 0, 110, 55, 63), _box("7.12%55升", 5, 65, 64, 72)]
+        inv = page(item_name=None, item_spec=None, item_unit="瓶", extra_boxes=parts)
+        self.assertEqual((inv.items[0].name, inv.items[0].spec), ("测试气体", "97.12%55升"))
+        for name, expected in (("包装测试气体TESTX24升", ("包装测试气体", "TESTX24升")),
+                               ("测试液体180升", ("测试液体", "180升"))):
+            inv = page(item_name=name, item_spec=None)
+            self.assertEqual((inv.items[0].name, inv.items[0].spec), expected)
+        inv = page(item_name="测试桶25升", item_spec="B2")
+        self.assertEqual((inv.items[0].name, inv.items[0].spec), ("测试桶25升", "B2"))
+        self.assertEqual(page(item_name="测试管60L", item_spec=None, item_unit="根").items[0].spec, "")
+
+    def test_unit_retry_reads_its_own_cell_and_preserves_empty_cells(self):
+        image = np.full((160, 850, 3), 255, dtype=np.uint8)
+        with patch("invoice2rkd.core.ocr_image") as ocr:
+            self.assertEqual(page(item_unit=None, image=image).items[0].unit, "")
+        ocr.assert_not_called()
+        image[55:63, 213:227] = 0
+        for confidence, expected in ((0.98, "张"), (0.7, "")):
+            with patch("invoice2rkd.core.ocr_image", return_value=[{"t": "张", "s": confidence}]) as ocr:
+                self.assertEqual(page(item_unit=None, image=image).items[0].unit, expected)
+            self.assertGreater(np.count_nonzero(ocr.call_args.args[0] < 110), 50)
 
     def test_one_and_two_cents_each_equation(self):
         for delta in (Decimal("0.01"), Decimal("-0.01"), Decimal("0.02"), Decimal("-0.02")):

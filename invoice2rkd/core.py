@@ -1044,6 +1044,50 @@ def _has_currency_prefix(box: dict) -> bool:
     return bool(re.match(r"^[-−]?[¥￥Yy]-?\d", norm_text(box["t"])))
 
 
+def _read_unit_cell(image: np.ndarray, columns, band, amount_box) -> str:
+    """Retry a missing unit using the image of its own cell."""
+    left, right = columns
+    margin = (right - left) * 0.1
+    radius = max(12, amount_box["h"] * 1.25)
+    center = amount_box["cy"]
+    y0 = max(0, math.floor(max(band[0], center - radius)))
+    y1 = min(image.shape[0], math.ceil(min(band[1], center + radius)))
+    x0 = max(0, math.floor(left + margin))
+    x1 = min(image.shape[1], math.ceil(right - margin))
+    if y0 >= y1 or x0 >= x1:
+        return ""
+    crop = image[y0:y1, x0:x1]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if np.count_nonzero(gray < 110) < max(15, gray.size * 0.004):
+        return ""
+    enlarged = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    try:
+        recognized = ocr_image(enlarged)
+    except Exception:
+        return ""  # This optional retry must not discard the invoice.
+    if len(recognized) == 1:
+        value = norm_text(recognized[0]["t"])
+        if recognized[0]["s"] >= 0.85 and value in VALID_UNITS:
+            return value
+    return ""
+
+
+_CAPACITY_SPEC = re.compile(r"((?:\d+(?:\.\d+)?[%％]|[A-Z][A-Z0-9./×*\-]*)?"
+                            r"\d+(?:\.\d+)?(?:毫升|升|m?L))$", re.I)
+
+
+def _extract_capacity_spec(name: str, spec: str, unit: str) -> tuple[str, str]:
+    if spec:
+        return name, spec
+    match = _CAPACITY_SPEC.search(name)
+    if not match or not re.search(r"[\u4e00-\u9fff]", name[:match.start()]):
+        return name, spec
+    value = match[1]
+    if value.endswith("升") or unit in {"瓶", "桶", "罐", "杜瓦瓶", "集装格"}:
+        return name[:match.start()].rstrip(), value
+    return name, spec
+
+
 @dataclass
 class LineItem:
     index: int
@@ -1304,6 +1348,8 @@ def parse_invoice(
     width: int,
     height: int,
     text_layer: bool = False,
+    *,
+    image: Optional[np.ndarray] = None,
 ) -> Invoice:
     headers = get_headers(boxes)
     missing = [k for k in ("name", "spec", "unit", "qty", "price", "amount", "rate", "tax") if not headers.get(k)]
@@ -1602,7 +1648,10 @@ def parse_invoice(
                 continue
             if jb == 0 and not row["spec"] and b["x1"] > ranges["spec"][0] + 5:
                 m = re.search(r"([0-9A-Za-zφΦ][0-9A-Za-zφΦ.*×xX°/\-]*)$", t)
-                if m and m.start() > 0:
+                following = norm_text(name_boxes[1]["t"]) if len(name_boxes) > 1 else ""
+                split_number = (m and m[1].isdigit()
+                                and re.match(r"(?:\d*\.\d+|\d+)(?:[%％]|毫升|升)", following))
+                if m and m.start() > 0 and not split_number:
                     spec_parts.insert(0, m.group(1))
                     t = t[: m.start()]
             name_parts.append(t)
@@ -1626,6 +1675,10 @@ def parse_invoice(
         spec = re.sub(r"\s*\*\s*", "*", spec)
         spec = re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", spec)
 
+        unit = unit_ocr[i] or ""
+        if not unit and image is not None:
+            unit = _read_unit_cell(image, ranges["unit"], bands[i], anchors[i][1])
+        name, spec = _extract_capacity_spec(name, spec, unit)
         if name in RESOURCES.completions:
             name = RESOURCES.completions[name]
         else:
@@ -1634,7 +1687,6 @@ def parse_invoice(
         if not spec:
             spec = RESOURCES.catalog.spec_for(seller, name, "")
 
-        unit = unit_ocr[i] or ""
         inferred = infer_unit(seller, name, spec, unit)
         if unit not in VALID_UNITS:
             unit = inferred
@@ -2021,7 +2073,7 @@ def _ocr_page_invoice(f: Path, page_idx: int, doc, dpi: int):
     if not qr_payloads and not title:
         raise PageSkip("不是发票页（可能是费用报销单）")
     try:
-        invoice = parse_invoice(boxes, qr_payloads, oriented.shape[1], oriented.shape[0])
+        invoice = parse_invoice(boxes, qr_payloads, oriented.shape[1], oriented.shape[0], image=oriented)
     except ParseError as e:
         qinfo = parse_qr_payload(qr_payloads[0] if qr_payloads else "")
         seller = seller_from_boxes(boxes, oriented.shape[1])
@@ -2228,7 +2280,7 @@ def process_inputs(
                     )
                     continue
                 try:
-                    invoice = parse_invoice(boxes, qr_payloads, oriented.shape[1], oriented.shape[0])
+                    invoice = parse_invoice(boxes, qr_payloads, oriented.shape[1], oriented.shape[0], image=oriented)
                 except ParseError as e:
                     qinfo = parse_qr_payload(qr_payloads[0] if qr_payloads else "")
                     seller = seller_from_boxes(boxes, oriented.shape[1])

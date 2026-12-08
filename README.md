@@ -17,7 +17,7 @@ If you have to copy item names, specs, quantities, unit prices and tax into a fi
 
 
 > Windows 10/11 · fully offline · MIT License  
-> Current v1.4.0: stricter invoice reconciliation, OCR subtotal fixes, resumable batches, and fixed-width continuous-paper receipts.
+> Current v1.4.1: stricter invoice reconciliation, OCR subtotal fixes, resumable batches, and fixed-width continuous-paper receipts.
 
 ---
 
@@ -52,7 +52,7 @@ Built for procurement, finance, warehouse and admin staff who process invoices i
 
 ## Quick start (portable)
 
-1. Download the portable zip (`invoice2rkd-v1.4.0-portable.zip`) from **Releases**.
+1. Download the portable zip (`invoice2rkd-v1.4.1-portable.zip`) from **Releases**.
 2. Extract it and run `入库单生成器\入库单生成器.exe` (keep the `_internal` folder next to the exe).
 3. Click **Company Settings** (top right), fill in the receipt title and buyer company name, save.
 4. Drag invoice PDFs/images into the left list, or click **Add PDF/Images**.
